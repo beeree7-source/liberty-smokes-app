@@ -2569,13 +2569,19 @@ def _uploads_to_attachments(uploads) -> list[dict]:
     ]
 
 
+@st.fragment(run_every="10s")
 def page_inbox(pg: SyncPostgrestClient):
     st.header("Inbox")
     st.caption("Emails from your sales reps and from your members. Reply right here.")
+    st.caption(
+        "Automatically checks every minute, including while you use other pages. "
+        "Change Email history in Settings > Inbox Email Config (IMAP). "
+        "Shows the newest 25 matching emails per inbox; Search filters these loaded messages. "
+        "Member matching checks up to 400 recent senders."
+    )
 
     if st.button("Refresh", key="inbox_refresh"):
         st.session_state["inbox_nonce"] = int(st.session_state.get("inbox_nonce", 0)) + 1
-        st.rerun()
 
     reps_tab, members_tab = st.tabs(["Reps / Companies", "Members"])
     with reps_tab:
@@ -2588,7 +2594,7 @@ def _render_inbox_tab(pg: SyncPostgrestClient, source: str):
     is_members = source == "members"
     top_right = st.container()
 
-    messages, error = get_rep_inbox(pg, source=source)
+    messages, error = get_rep_inbox(pg, wait=False, source=source)
     if error == "not_configured":
         st.info("Set up the inbox connection in Settings → Inbox Email Config (IMAP) first.")
         return
@@ -2600,17 +2606,19 @@ def _render_inbox_tab(pg: SyncPostgrestClient, source: str):
         )
         return
     if error == "loading":
-        st.info("Still checking your inbox. Click Refresh in a moment.")
+        st.info("Checking your inbox in the background. Messages will appear automatically.")
         return
     if error:
         st.error(f"Could not check the inbox: {error}")
-        return
+        if not messages:
+            return
+        st.caption("Showing the last successfully loaded messages.")
 
     read_ids = load_inbox_read_ids(pg)
     unread = [m for m in messages if m["uid"] not in read_ids]
     if is_members:
         name_by_email = {}
-        for m in fetch_members(pg):
+        for m in _inbox_members(pg):
             addr = parseaddr(str(m.get("email") or "").strip())[1].strip().lower()
             if addr:
                 name_by_email[addr] = f"{m.get('first_name', '')} {m.get('last_name', '')}".strip()
@@ -2705,7 +2713,7 @@ def _render_inbox_tab(pg: SyncPostgrestClient, source: str):
                                 attachments=atts,
                             )
                     st.session_state["inbox_flash"] = f"Forwarded {len(items)} message(s) to {', '.join(recipients)}."
-                    st.rerun()
+                    st.rerun(scope="fragment")
                 except Exception as exc:
                     st.error(f"Failed to forward: {exc}")
 
@@ -2718,7 +2726,7 @@ def _render_inbox_tab(pg: SyncPostgrestClient, source: str):
         _clear_selection()
         st.session_state["inbox_nonce"] = int(st.session_state.get("inbox_nonce", 0)) + 1
         st.session_state["inbox_flash"] = f"{len(items)} message(s): {note}"
-        st.rerun()
+        st.rerun(scope="fragment")
 
     flash = st.session_state.pop("inbox_flash", "")
     if flash:
@@ -2732,11 +2740,11 @@ def _render_inbox_tab(pg: SyncPostgrestClient, source: str):
     if bar[2].button("Mark read", key=f"inbox_bulk_read_{source}", disabled=not has_sel):
         save_inbox_read_ids(pg, read_ids | {m["uid"] for m in selected})
         _clear_selection()
-        st.rerun()
+        st.rerun(scope="fragment")
     if bar[3].button("Mark unread", key=f"inbox_bulk_unread_{source}", disabled=not has_sel):
         save_inbox_read_ids(pg, read_ids - {m["uid"] for m in selected})
         _clear_selection()
-        st.rerun()
+        st.rerun(scope="fragment")
     with bar[4].popover("Forward", disabled=not has_sel):
         _forward_form(selected, f"bulk_{source}")
     with bar[5].popover("Delete", disabled=not has_sel):
@@ -2745,7 +2753,7 @@ def _render_inbox_tab(pg: SyncPostgrestClient, source: str):
             _delete(selected)
     if unread and st.button("Mark all as read", key=f"inbox_mark_all_{source}"):
         save_inbox_read_ids(pg, read_ids | {m["uid"] for m in messages})
-        st.rerun()
+        st.rerun(scope="fragment")
 
     if not visible:
         st.info("No messages match.")
@@ -2775,10 +2783,10 @@ def _render_inbox_tab(pg: SyncPostgrestClient, source: str):
             if is_unread:
                 if actions[0].button("Mark as read", key=f"inbox_read_{key_suffix}"):
                     save_inbox_read_ids(pg, read_ids | {uid})
-                    st.rerun()
+                    st.rerun(scope="fragment")
             elif actions[0].button("Mark as unread", key=f"inbox_unread_{key_suffix}"):
                 save_inbox_read_ids(pg, read_ids - {uid})
-                st.rerun()
+                st.rerun(scope="fragment")
             with actions[1].popover("Forward"):
                 _forward_form([message], f"one_{key_suffix}")
             with actions[2].popover("Delete"):
@@ -2802,24 +2810,25 @@ def _render_inbox_tab(pg: SyncPostgrestClient, source: str):
                     st.warning("Write a reply first.")
                 else:
                     try:
-                        send_email(
-                            smtp["host"],
-                            int(smtp["port"]),
-                            smtp.get("username", ""),
-                            smtp.get("password", ""),
-                            reply_to,
-                            subject if subject.lower().startswith("re:") else f"Re: {subject}",
-                            reply_text.strip(),
-                            security=smtp.get("security", "SSL"),
-                            from_addr=smtp.get("from_addr", ""),
-                            in_reply_to=message.get("message_id", ""),
-                            references=message.get("references", ""),
-                            attachments=_uploads_to_attachments(reply_files),
-                        )
+                        with st.spinner("Sending reply..."):
+                            send_email(
+                                smtp["host"],
+                                int(smtp["port"]),
+                                smtp.get("username", ""),
+                                smtp.get("password", ""),
+                                reply_to,
+                                subject if subject.lower().startswith("re:") else f"Re: {subject}",
+                                reply_text.strip(),
+                                security=smtp.get("security", "SSL"),
+                                from_addr=smtp.get("from_addr", ""),
+                                in_reply_to=message.get("message_id", ""),
+                                references=message.get("references", ""),
+                                attachments=_uploads_to_attachments(reply_files),
+                            )
                         save_inbox_read_ids(pg, read_ids | {uid})
                         st.session_state["inbox_att_gen"] = st.session_state.get("inbox_att_gen", 0) + 1
                         st.session_state[f"inbox_sent_{key_suffix}"] = reply_to
-                        st.rerun()
+                        st.rerun(scope="fragment")
                     except Exception as exc:
                         st.error(f"Failed to send reply: {exc}")
 
@@ -3007,13 +3016,13 @@ def send_email(
 
     security_mode = (security or "SSL").upper()
     if security_mode == "SSL":
-        with smtplib.SMTP_SSL(smtp_host, smtp_port) as server:
+        with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=20) as server:
             if smtp_user and smtp_pass:
                 server.login(smtp_user, smtp_pass)
             server.send_message(msg)
         return
 
-    with smtplib.SMTP(smtp_host, smtp_port) as server:
+    with smtplib.SMTP(smtp_host, smtp_port, timeout=20) as server:
         if security_mode == "STARTTLS":
             server.starttls()
         if smtp_user and smtp_pass:
@@ -3214,7 +3223,9 @@ def fetch_inbox_attachments(settings: dict, imap_uid: str) -> list[dict]:
             )
     return out
 
-def fetch_ordering_rep_emails(settings: dict, allowed_addresses: list[str], limit: int = 25) -> list[dict]:
+def fetch_ordering_rep_emails(
+    settings: dict, allowed_addresses: list[str], limit: int = 25, history_days: int = 30
+) -> list[dict]:
     # Entries without "@" are company/brand keywords matched inside the sender address.
     keywords = sorted({str(a).strip().lower() for a in allowed_addresses if a and "@" not in str(a)})
     allowed = {
@@ -3245,20 +3256,29 @@ def fetch_ordering_rep_emails(settings: dict, allowed_addresses: list[str], limi
         if status != "OK":
             raise RuntimeError("Could not open the inbox.")
 
+        since = ""
+        if history_days:
+            cutoff = datetime.date.today() - datetime.timedelta(days=history_days)
+            months = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+            since = f'SINCE {cutoff.day:02d}-{months[cutoff.month - 1]}-{cutoff.year}'
+
         if len(allowed) > 30:
             # Too many addresses for one IMAP OR query: scan recent senders and filter locally.
-            status, results = mailbox.uid("SEARCH", None, "ALL")
-            recent = (results[0].split() if status == "OK" and results and results[0] else [])[-400:]
+            status, results = mailbox.uid("SEARCH", None, since or "ALL")
+            if status != "OK":
+                raise RuntimeError("The mail server could not search recent messages.")
+            recent = (results[0].split() if results and results[0] else [])[-400:]
             message_ids = []
             for start in range(0, len(recent), 100):
                 chunk = recent[start:start + 100]
                 status, parts = mailbox.uid("FETCH", b",".join(chunk).decode(), "(BODY.PEEK[HEADER.FIELDS (FROM)])")
                 if status != "OK":
-                    continue
+                    raise RuntimeError("The mail server could not load message senders.")
                 for part in parts:
                     if isinstance(part, tuple) and isinstance(part[1], bytes):
                         sender = parseaddr(part[1].decode("utf-8", errors="replace").partition(":")[2].strip())[1].lower()
-                        if sender in allowed:
+                        norm_sender = re.sub(r"[^a-z0-9]", "", sender)
+                        if sender in allowed or any(kw in norm_sender for kw in keywords):
                             message_ids.append(_imap_uid_of(part[0]))
         else:
             criteria = [f'FROM "{address}"' for address in sorted(allowed)]
@@ -3266,17 +3286,20 @@ def fetch_ordering_rep_emails(settings: dict, allowed_addresses: list[str], limi
             query = criteria[-1]
             for criterion in reversed(criteria[:-1]):
                 query = f"OR {criterion} {query}"
-            status, results = mailbox.uid("SEARCH", None, query)
-            message_ids = results[0].split() if status == "OK" and results and results[0] else []
+            status, results = mailbox.uid("SEARCH", None, f"{since} {query}" if since else query)
+            if status != "OK":
+                raise RuntimeError("The mail server could not search messages.")
+            message_ids = results[0].split() if results and results[0] else []
 
         ordered_ids = sorted(message_ids, key=lambda value: int(value), reverse=True)[:max(1, int(limit))]
         fetched: dict[bytes, bytes] = {}
         if ordered_ids:
             status, parts = mailbox.uid("FETCH", b",".join(ordered_ids).decode(), "(BODY.PEEK[]<0.60000>)")
-            if status == "OK":
-                for part in parts:
-                    if isinstance(part, tuple) and isinstance(part[1], bytes):
-                        fetched[_imap_uid_of(part[0])] = part[1]
+            if status != "OK":
+                raise RuntimeError("The mail server could not load messages.")
+            for part in parts:
+                if isinstance(part, tuple) and isinstance(part[1], bytes):
+                    fetched[_imap_uid_of(part[0])] = part[1]
 
         messages = []
         for message_id in ordered_ids:
@@ -3336,6 +3359,13 @@ def fetch_ordering_rep_emails(settings: dict, allowed_addresses: list[str], limi
 
 
 INBOX_READ_IDS_KEY = "ordering_inbox_read_ids"
+INBOX_HISTORY_DAYS_KEY = "ordering_inbox_history_days"
+INBOX_HISTORY_OPTIONS = [30, 90, 365, 0]
+
+
+def load_inbox_history_days(pg: SyncPostgrestClient) -> int:
+    days = _int_setting(get_setting(pg, INBOX_HISTORY_DAYS_KEY), 30)
+    return days if days in INBOX_HISTORY_OPTIONS else 30
 
 
 def _ordering_rep_addresses(pg: SyncPostgrestClient) -> tuple[str, ...]:
@@ -3362,30 +3392,50 @@ def save_inbox_read_ids(pg: SyncPostgrestClient, read_ids: set[str]):
     save_setting(pg, INBOX_READ_IDS_KEY, json.dumps(sorted(read_ids)[-1000:]))
 
 
-_INBOX_CACHE: dict = {}
-_INBOX_CACHE_LOCK = threading.Lock()
-_INBOX_TTL_SECONDS = 180
+@st.cache_resource
+def _inbox_cache_state():
+    return {}, threading.Lock()
 
 
-def _inbox_refresh(key: tuple, settings: dict, addresses: tuple):
+_INBOX_CACHE, _INBOX_CACHE_LOCK = _inbox_cache_state()
+_INBOX_TTL_SECONDS = 60
+
+
+def _inbox_refresh(key: tuple, settings: dict, addresses: tuple, history_days: int):
     try:
-        result = (fetch_ordering_rep_emails(settings, list(addresses)), "")
+        result = (fetch_ordering_rep_emails(settings, list(addresses), history_days=history_days), "")
     except Exception as exc:
         result = ([], str(exc))
     with _INBOX_CACHE_LOCK:
         entry = _INBOX_CACHE.setdefault(key, {})
+        if result[1] and entry.get("result"):
+            result = (entry["result"][0], result[1])
         entry.update(result=result, ts=time.time(), thread=None)
 
 
-def _inbox_start_refresh(key: tuple, settings: dict, addresses: tuple) -> threading.Thread | None:
+def _inbox_start_refresh(
+    key: tuple, settings: dict, addresses: tuple, history_days: int, force: bool = False
+) -> threading.Thread | None:
     with _INBOX_CACHE_LOCK:
         entry = _INBOX_CACHE.setdefault(key, {})
         if entry.get("thread") is not None:
             return entry["thread"]
-        thread = threading.Thread(target=_inbox_refresh, args=(key, settings, addresses), daemon=True)
+        if not force and entry.get("result") is not None and time.time() - entry.get("ts", 0) < _INBOX_TTL_SECONDS:
+            return None
+        thread = threading.Thread(target=_inbox_refresh, args=(key, settings, addresses, history_days), daemon=True)
         entry["thread"] = thread
     thread.start()
     return thread
+
+
+def _inbox_members(pg: SyncPostgrestClient) -> list[dict]:
+    nonce = int(st.session_state.get("inbox_nonce", 0))
+    cached = st.session_state.get("_inbox_members")
+    if cached and cached["nonce"] == nonce and time.time() - cached["ts"] < _INBOX_TTL_SECONDS:
+        return cached["members"]
+    members = fetch_members(pg)
+    st.session_state["_inbox_members"] = {"members": members, "nonce": nonce, "ts": time.time()}
+    return members
 
 
 def _member_inbox_addresses(pg: SyncPostgrestClient) -> tuple[str, ...]:
@@ -3393,35 +3443,158 @@ def _member_inbox_addresses(pg: SyncPostgrestClient) -> tuple[str, ...]:
         sorted(
             {
                 addr
-                for m in fetch_members(pg)
+                for m in _inbox_members(pg)
                 if (addr := parseaddr(str(m.get("email") or "").strip())[1].strip().lower())
             }
         )
     )
 
 
-def get_rep_inbox(pg: SyncPostgrestClient, wait: bool = True, source: str = "reps") -> tuple[list[dict], str]:
+def _inbox_request(pg: SyncPostgrestClient, source: str) -> tuple:
     settings = load_ordering_imap_settings(pg)
     if source == "members":
         addresses = _member_inbox_addresses(pg)
     else:
         addresses = _ordering_rep_addresses(pg) + _ordering_rep_keywords(pg)
     if not (settings["host"] and settings["username"] and settings["password"]):
-        return [], "not_configured"
+        return (), settings, addresses, 30, "not_configured"
     if not addresses:
-        return [], "no_reps"
-    key = (source, settings["username"], settings["host"], tuple(addresses), int(st.session_state.get("inbox_nonce", 0)))
-    entry = _INBOX_CACHE.get(key) or {}
-    fresh = entry.get("result") is not None and time.time() - entry.get("ts", 0) < _INBOX_TTL_SECONDS
-    if fresh:
-        return entry["result"]
-    thread = _inbox_start_refresh(key, settings, addresses)
+        return (), settings, addresses, 30, "no_reps"
+    history_days = load_inbox_history_days(pg)
+    credential_id = hashlib.sha256(str(settings["password"]).encode("utf-8")).hexdigest()
+    key = (
+        source, settings["username"], settings["host"], settings["port"],
+        settings["security"], credential_id, tuple(addresses), history_days,
+    )
+    return key, settings, addresses, history_days, ""
+
+
+def get_rep_inbox(pg: SyncPostgrestClient, wait: bool = True, source: str = "reps") -> tuple[list[dict], str]:
+    key, settings, addresses, history_days, error = _inbox_request(pg, source)
+    if error:
+        return [], error
+    nonce = int(st.session_state.get("inbox_nonce", 0))
+    nonce_key = f"_inbox_refresh_nonce_{source}"
+    force = nonce != st.session_state.get(nonce_key, 0)
+    st.session_state[nonce_key] = nonce
+    thread = _inbox_start_refresh(key, settings, addresses, history_days, force=force)
     if wait and thread is not None:
         thread.join(timeout=60)
-        entry = _INBOX_CACHE.get(key) or {}
+    with _INBOX_CACHE_LOCK:
+        entry = dict(_INBOX_CACHE.get(key) or {})
+    if wait and thread is not None and thread.is_alive():
+        return [], "loading"
     if entry.get("result") is not None:
         return entry["result"]
     return [], "loading"
+
+
+def _inbox_poll_loop(state: dict):
+    while not state["stop"].wait(10):
+        with state["lock"]:
+            if time.monotonic() > state["expires"]:
+                return
+            jobs = list(state["jobs"])
+        for key, settings, addresses, history_days in jobs:
+            try:
+                _inbox_start_refresh(key, settings, addresses, history_days)
+            except Exception as exc:
+                with state["lock"]:
+                    state["error"] = str(exc)
+                return
+
+
+def _stop_inbox_poller():
+    state = st.session_state.pop("_inbox_poller", None)
+    if state:
+        state["stop"].set()
+
+
+def _ensure_inbox_poller(jobs: list[tuple]):
+    state = st.session_state.get("_inbox_poller")
+    if state and state.get("error"):
+        st.error(f"Background inbox watcher stopped: {state['error']}")
+        _stop_inbox_poller()
+        return
+    if not state or not state["thread"].is_alive():
+        state = {
+            "lock": threading.Lock(), "stop": threading.Event(),
+            "jobs": [], "expires": 0.0, "error": "",
+        }
+        state["thread"] = threading.Thread(target=_inbox_poll_loop, args=(state,), daemon=True)
+        st.session_state["_inbox_poller"] = state
+        with state["lock"]:
+            state.update(jobs=jobs, expires=time.monotonic() + 600)
+        state["thread"].start()
+    else:
+        with state["lock"]:
+            state.update(jobs=jobs, expires=time.monotonic() + 600)
+
+
+def _inbox_new_messages(source: str, messages: list[dict]) -> set[str]:
+    seen_by_source = st.session_state.setdefault("_inbox_seen", {})
+    current = {str(message["uid"]) for message in messages}
+    previous = seen_by_source.get(source)
+    seen_by_source[source] = set(previous or ()) | current
+    return current - previous if previous is not None else set()
+
+
+def _render_inbox_desktop_alerts(event_ids: list[str], account: str):
+    payload = json.dumps({"ids": event_ids, "account": account}).replace("<", "\\u003c")
+    template = (Path(__file__).resolve().parent / "integrations" / "inbox_notifications.html").read_text(encoding="utf-8")
+    components.html(template.replace("__INBOX_DATA__", payload), height=100)
+
+
+@st.fragment(run_every="10s")
+def _render_inbox_watcher(pg: SyncPostgrestClient):
+    current = st.session_state.get(AUTH_SESSION_KEY)
+    me = next(
+        (user for user in load_app_users(pg) if user["username"] == current["username"] and user.get("active", True)),
+        None,
+    ) if current else None
+    if (
+        not me or not user_can_access(me, "Inbox")
+        or not _bool_setting(get_setting(pg, NAV_PAGE_SETTING_KEYS["Inbox"]), True)
+    ):
+        _stop_inbox_poller()
+        return
+    jobs = []
+    unread_ids = set()
+    new_ids = set()
+    read_ids = load_inbox_read_ids(pg)
+    errors = []
+    for source in ("reps", "members"):
+        key, settings, addresses, history_days, config_error = _inbox_request(pg, source)
+        if config_error:
+            continue
+        jobs.append((key, settings, addresses, history_days))
+        messages, error = get_rep_inbox(pg, wait=False, source=source)
+        unread_ids.update(m["uid"] for m in messages if m["uid"] not in read_ids)
+        if error and error != "loading":
+            errors.append(f"{source}: {error}")
+        if not error:
+            scope = hashlib.sha256(repr(key).encode("utf-8")).hexdigest()
+            new_ids.update(_inbox_new_messages(scope, messages) - read_ids)
+    if not jobs:
+        _stop_inbox_poller()
+        return
+    _ensure_inbox_poller(jobs)
+    st.caption(f"Inbox: {len(unread_ids)} unread · checking in the background")
+    if errors:
+        st.warning("Inbox refresh failed: " + "; ".join(errors))
+    if new_ids:
+        st.toast(f"{len(new_ids)} new email(s) in your inbox", icon="📬")
+    account = hashlib.sha256(
+        (str(me["username"]) + str(jobs[0][1]["username"]) + str(jobs[0][1]["host"])).encode("utf-8")
+    ).hexdigest()
+    events_by_account = st.session_state.setdefault("_inbox_alert_events", {})
+    events = events_by_account.setdefault(account, [])
+    for uid in sorted(new_ids):
+        event_id = hashlib.sha256(uid.encode("utf-8")).hexdigest()
+        if event_id not in events:
+            events.append(event_id)
+    del events[:-100]
+    _render_inbox_desktop_alerts(events, account)
 
 
 def member_email_label(member: dict) -> str:
@@ -6976,11 +7149,26 @@ def page_settings(pg: SyncPostgrestClient):
             index=0 if inbox_settings["security"] == "SSL" else 1,
             key="cfg_imap_security",
         )
+        saved_history = load_inbox_history_days(pg)
+        imap_history = st.selectbox(
+            "Email history",
+            INBOX_HISTORY_OPTIONS,
+            index=INBOX_HISTORY_OPTIONS.index(saved_history),
+            format_func=lambda days: f"Last {days} days" if days else "All history (slower)",
+            key="cfg_imap_history_days",
+            help="Applies to both inboxes and background checks. Each inbox shows the newest 25 matches.",
+        )
+        st.caption(
+            "Both inboxes check for mail every minute on all pages while you are signed in. "
+            "Enable desktop email alerts in the sidebar for minimized-window notifications. "
+            "Keep the app open; sleeping browsers/computers can delay alerts."
+        )
         if st.button("Save Inbox Settings", key="cfg_imap_save"):
             save_setting(pg, "ordering_imap_host", imap_host.strip())
             save_setting(pg, "ordering_imap_port", str(int(imap_port)))
             save_setting(pg, "ordering_imap_security", imap_security)
             save_setting(pg, "ordering_imap_username", imap_username.strip())
+            save_setting(pg, INBOX_HISTORY_DAYS_KEY, str(imap_history))
             if imap_password.strip():
                 save_setting(pg, "ordering_imap_password", encrypt_secret(imap_password.strip()))
             st.session_state["inbox_nonce"] = int(st.session_state.get("inbox_nonce", 0)) + 1
@@ -7416,6 +7604,9 @@ def main():
     pg = get_postgrest_client()
     me = _require_login(pg)
     if not me:
+        _stop_inbox_poller()
+        st.session_state.pop("_inbox_seen", None)
+        st.session_state.pop("_inbox_alert_events", None)
         return
     nav_pages = [
         page_name
@@ -7427,6 +7618,7 @@ def main():
     if me.get("role") == "admin":
         nav_pages.append("Users")
     if not nav_pages:
+        _stop_inbox_poller()
         st.warning("Your account has no pages assigned yet. Ask an admin for access.")
         if st.button("Sign out"):
             st.session_state.pop(AUTH_SESSION_KEY, None)
@@ -7435,20 +7627,6 @@ def main():
     query_page = str(st.query_params.get("liberty_nav") or "").strip()
     if st.session_state.get("nav_page") not in nav_pages:
         st.session_state["nav_page"] = query_page if query_page in nav_pages else nav_pages[0]
-
-    unread_count = 0
-    if "Inbox" in nav_pages:
-        inbox_messages, inbox_error = get_rep_inbox(pg, wait=False)
-        member_messages, member_error = get_rep_inbox(pg, wait=False, source="members")
-        read_ids = load_inbox_read_ids(pg)
-        if not inbox_error:
-            unread_count += sum(1 for m in inbox_messages if m["uid"] not in read_ids)
-        if not member_error:
-            unread_count += sum(1 for m in member_messages if m["uid"] not in read_ids)
-        if not inbox_error or not member_error:
-            if unread_count > int(st.session_state.get("inbox_notified_count", 0)):
-                st.toast(f"{unread_count} unread email(s) in your inbox", icon="📬")
-            st.session_state["inbox_notified_count"] = unread_count
 
     with st.sidebar:
         logo_path = get_sidebar_logo_path()
@@ -7459,12 +7637,18 @@ def main():
             nav_pages,
             key="nav_page",
             label_visibility="collapsed",
-            format_func=lambda name: f"Inbox ({unread_count})" if name == "Inbox" and unread_count else name,
         )
         st.caption(f"Signed in as {me['name']}")
         if st.button("Sign out", key="auth_signout"):
+            _stop_inbox_poller()
+            st.session_state.pop("_inbox_seen", None)
+            st.session_state.pop("_inbox_alert_events", None)
             st.session_state.pop(AUTH_SESSION_KEY, None)
             st.rerun()
+        if "Inbox" in nav_pages:
+            _render_inbox_watcher(pg)
+        else:
+            _stop_inbox_poller()
         if "page" in st.query_params:
             del st.query_params["page"]
         if st.query_params.get("liberty_nav") != page:

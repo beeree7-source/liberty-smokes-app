@@ -18,6 +18,7 @@ $appFilePath = Join-Path $projectRoot "app.py"
 $logoFilePath = Join-Path $projectRoot "logo.png"
 $iconFilePath = Join-Path $projectRoot "logo.ico"
 $launcherFilePath = Join-Path $projectRoot "launcher.py"
+$inboxAlertsPath = Join-Path $projectRoot "integrations\inbox_notifications.html"
 
 if (-not (Test-Path $appFilePath)) {
     throw "Could not find app file at $appFilePath"
@@ -69,6 +70,7 @@ $pyInstallerArgs = @(
     "--hidden-import", "streamlit.web.cli",
     "--add-data", "$appFilePath;.",
     "--add-data", "$logoFilePath;.",
+    "--add-data", "$inboxAlertsPath;integrations",
     $launcherFilePath
 )
 

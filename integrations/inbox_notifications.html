@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><style>
+body { margin: 0; font: 13px system-ui, sans-serif; color: #777; }
+button { padding: 7px 10px; border: 1px solid #aaa; border-radius: 6px; cursor: pointer; }
+p { margin: 6px 0; }
+</style></head>
+<body>
+<button id="enable" type="button">Enable desktop email alerts</button>
+<p id="status" role="status"></p>
+<script>
+const data = __INBOX_DATA__;
+const button = document.getElementById("enable");
+const status = document.getElementById("status");
+const storageKey = "liberty-inbox-alerts-" + data.account;
+function updatePermission() {
+  if (!("Notification" in window) || !window.isSecureContext) {
+    button.disabled = true;
+    status.textContent = "Desktop alerts need a supported browser on HTTPS or localhost.";
+    return;
+  }
+  button.disabled = Notification.permission !== "default";
+  status.textContent = Notification.permission === "granted"
+    ? "Desktop alerts enabled. Keep the app open and signed in."
+    : Notification.permission === "denied"
+      ? "Desktop alerts blocked. Allow notifications in your browser's site settings."
+      : "Allow notifications to see new-mail alerts when minimized.";
+}
+function notify() {
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  try {
+    const seen = JSON.parse(localStorage.getItem(storageKey) || "[]");
+    const fresh = data.ids.filter(id => !seen.includes(id));
+    if (!fresh.length) return;
+    const notification = new Notification("Liberty Smokes: new email", {
+      body: `${fresh.length} new email(s). Open the Inbox to read them.`,
+      tag: "liberty-inbox-" + data.account
+    });
+    notification.onclick = () => { window.top.focus(); notification.close(); };
+    localStorage.setItem(storageKey, JSON.stringify([...seen, ...fresh].slice(-200)));
+  } catch (error) {
+    status.textContent = "Could not show desktop alert: " + error.message;
+  }
+}
+button.addEventListener("click", async () => {
+  try {
+    await Notification.requestPermission();
+    updatePermission();
+    notify();
+  } catch (error) {
+    status.textContent = "Could not enable desktop alerts: " + error.message;
+  }
+});
+updatePermission();
+notify();
+</script>
+</body></html>

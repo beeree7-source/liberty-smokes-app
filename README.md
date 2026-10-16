@@ -96,6 +96,31 @@ The application intentionally keeps authentication in the secure Streamlit serve
 streamlit run app.py
 ```
 
+## Email inbox
+
+- Reps and Members inboxes check for new mail about once a minute on every page while signed in.
+  A server-side watcher keeps checking even when the app window is minimized. A small sidebar
+  fragment updates the unread count and shows new-mail toasts without rerunning the active page.
+- Configure **Email history** under **Settings > Inbox Email Config (IMAP)** and click
+  **Save Inbox Settings**. The saved setting applies to both inboxes and background checks.
+  The default is **Last 30 days**; choose 90 days, 365 days, or **All history (slower)**
+  when you need older mail. Each inbox displays the newest 25 matches.
+  For more than 30 contact addresses, matching checks the newest 400 senders in the selected period.
+  **Search** filters loaded messages, not the entire mailbox.
+- **Refresh** requests a background check immediately and keeps the previous messages visible.
+  Refresh failures are shown explicitly without discarding previously loaded messages.
+- Use **Enable desktop email alerts** in the sidebar and grant browser permission for
+  notifications outside the app, including when minimized. Alerts contain only a new-mail count,
+  not email content. Opening the app, changing history, or marking mail unread does not notify
+  about existing messages; newly discovered unread message IDs trigger alerts even if the
+  total unread count stays unchanged. Desktop alerts are deduplicated across same-origin tabs.
+- Keep the app open and signed in. Desktop alerts require a supported browser on HTTPS or
+  localhost and OS notifications enabled. Browser suspension, a lost connection, or computer
+  sleep can delay alerts until reconnection; this is not a closed-app push service. Server
+  polling stops on sign-out or after 10 minutes without a connected-session heartbeat.
+- SMTP connections use a 20-second socket timeout and replies show a sending indicator.
+  Provider/network delays can still affect sending; no automatic send retries are performed.
+
 ## Data Safety Backup (Recommended Before Changes)
 
 This project includes a read-only backup script that exports key Supabase tables to CSV.
