@@ -299,6 +299,27 @@ def get_postgrest_client() -> SyncPostgrestClient:
 # ── Utilities ──────────────────────────────────────────────────────────────────
 
 GLOBAL_PENDING_WIDGET_RESET_KEY = "pending_global_widget_reset"
+APP_PAUSED_SETTING_KEY = "app_paused_v1"
+APP_PAUSED_MESSAGE_SETTING_KEY = "app_paused_message_v1"
+DEFAULT_APP_PAUSED_MESSAGE = "This app is currently paused. Please contact management to resume access."
+
+
+def _secrets_app_paused() -> tuple[bool, str]:
+    raw_flag = st.secrets.get("APP_PAUSED")
+    if isinstance(raw_flag, bool):
+        is_paused = raw_flag
+    else:
+        is_paused = str(raw_flag or "").strip().lower() in {"1", "true", "yes", "on"}
+    custom_msg = str(st.secrets.get("APP_PAUSED_MESSAGE") or "").strip()
+    return is_paused, (custom_msg or DEFAULT_APP_PAUSED_MESSAGE)
+
+
+def _render_paused_screen(message: str, *, allow_signout: bool = False):
+    st.title("Liberty Smokes")
+    st.warning(message)
+    if allow_signout and st.button("Sign out", key="paused_signout"):
+        st.session_state.pop(AUTH_SESSION_KEY, None)
+        st.rerun()
 
 
 def reset_widget_state(
@@ -6954,6 +6975,31 @@ def page_settings(pg: SyncPostgrestClient):
 
     _render_company_directory_editor(pg)
 
+    current_user = st.session_state.get(AUTH_SESSION_KEY) or {}
+    if current_user.get("role") == "admin":
+        with st.expander("App Access / Pause Mode", expanded=False):
+            cur_paused = _bool_setting(get_setting(pg, APP_PAUSED_SETTING_KEY), False)
+            cur_pause_msg = str(get_setting(pg, APP_PAUSED_MESSAGE_SETTING_KEY) or "").strip() or DEFAULT_APP_PAUSED_MESSAGE
+            pause_enabled = st.checkbox(
+                "Pause app for non-admin users",
+                value=cur_paused,
+                key="cfg_app_paused",
+                help="Blocks non-admin users with the message below. Admins can still sign in to unpause.",
+            )
+            pause_msg = st.text_input(
+                "Paused message shown to users",
+                value=cur_pause_msg,
+                key="cfg_app_paused_msg",
+            )
+            if st.button("Save Pause Settings", key="save_app_pause_settings"):
+                save_setting(pg, APP_PAUSED_SETTING_KEY, "true" if pause_enabled else "false")
+                save_setting(pg, APP_PAUSED_MESSAGE_SETTING_KEY, pause_msg.strip() or DEFAULT_APP_PAUSED_MESSAGE)
+                st.success("Pause settings saved.")
+                st.rerun()
+            st.caption(
+                "For a full lock that blocks everyone (including admins), set APP_PAUSED = true in Streamlit Cloud Secrets."
+            )
+
     with st.expander("Display", expanded=True):
         st.checkbox(
             "Enable mobile layout optimizations",
@@ -7683,6 +7729,11 @@ def main():
     pending_nav = st.session_state.pop("nav_page_next", None)
     if pending_nav:
         st.session_state["nav_page"] = pending_nav
+    secrets_paused, secrets_pause_msg = _secrets_app_paused()
+    if secrets_paused:
+        _stop_inbox_poller()
+        _render_paused_screen(secrets_pause_msg)
+        return
     pg = get_postgrest_client()
     me = _require_login(pg)
     if not me:
@@ -7690,6 +7741,13 @@ def main():
         st.session_state.pop("_inbox_seen", None)
         st.session_state.pop("_inbox_alert_events", None)
         return
+    if _bool_setting(get_setting(pg, APP_PAUSED_SETTING_KEY), False):
+        if me.get("role") != "admin":
+            _stop_inbox_poller()
+            pause_msg = str(get_setting(pg, APP_PAUSED_MESSAGE_SETTING_KEY) or "").strip() or DEFAULT_APP_PAUSED_MESSAGE
+            _render_paused_screen(pause_msg, allow_signout=True)
+            return
+        st.warning("App Pause Mode is ON — non-admin users are currently blocked. Turn it off in Settings.")
     nav_pages = [
         page_name
         for page_name, setting_key in NAV_PAGE_SETTING_KEYS.items()
