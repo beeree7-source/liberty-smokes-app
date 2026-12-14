@@ -502,7 +502,7 @@ def fetch_members(pg: SyncPostgrestClient):
             pg.from_("members")
             .select(
                 "id, first_name, last_name, email, phone, tier, status, locker, gift_card_number, "
-                "join_date, next_billing_date, last_reminder, next_gift_card_refill_date, last_gift_card_refill_date"
+                "join_date, next_billing_date, last_payment_date, last_reminder, next_gift_card_refill_date, last_gift_card_refill_date"
             )
             .execute()
             .data or []
@@ -784,6 +784,7 @@ def add_member(pg: SyncPostgrestClient, first_name, last_name, email, phone, tie
         "locker": locker or "—",
         "join_date": today,
         "next_billing_date": advance_billing(today, tier, months),
+        "last_payment_date": today,
         "last_reminder": "None",
     }
     inserted_id = None
@@ -830,7 +831,29 @@ def gift_card_refill_due_on_activation(tier: str) -> str:
     return today.isoformat()
 
 
-def update_member(pg: SyncPostgrestClient, member_id, first_name, last_name, email, phone, locker, status, tier=None):
+def _parse_optional_iso_date(value) -> datetime.date | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def update_member(
+    pg: SyncPostgrestClient,
+    member_id,
+    first_name,
+    last_name,
+    email,
+    phone,
+    locker,
+    status,
+    tier=None,
+    next_billing_date=None,
+    last_payment_date=...,
+):
     previous_status = ""
     previous_tier = ""
     try:
@@ -860,6 +883,10 @@ def update_member(pg: SyncPostgrestClient, member_id, first_name, last_name, ema
     }
     if tier:
         payload["tier"] = tier
+    if next_billing_date is not None:
+        payload["next_billing_date"] = str(next_billing_date).strip() or None
+    if last_payment_date is not ...:
+        payload["last_payment_date"] = str(last_payment_date).strip() or None
     try:
         pg.from_("members").update(payload).eq("id", member_id).execute()
     except Exception:
@@ -884,10 +911,12 @@ def delete_member(pg: SyncPostgrestClient, member_id):
 
 
 def process_payment(pg: SyncPostgrestClient, member_id, tier, current_due, months):
+    today = datetime.date.today().strftime("%Y-%m-%d")
     pg.from_("members").update(
         {
             "status": "Active",
             "next_billing_date": advance_billing(current_due, tier, months),
+            "last_payment_date": today,
             "last_reminder": "None",
         }
     ).eq("id", member_id).execute()
@@ -2019,6 +2048,9 @@ def clear_member_edit_widget_state(member_id):
         "e_ph_",
         "e_lk_",
         "e_st_",
+        "e_tier_",
+        "e_due_",
+        "e_last_paid_",
         "save_member_",
         "undo_member_",
         "restore_pick_",
@@ -3347,6 +3379,9 @@ def fetch_ordering_rep_emails(
                     "subject": str(parsed_message.get("Subject") or ""),
                     "date": str(parsed_message.get("Date") or ""),
                     "body": "\n\n".join(body_parts)[:5000],
+                    "has_attachments": any(
+                        part.get_content_disposition() == "attachment" for part in parsed_message.walk()
+                    ),
                     "links": links[:20],
                 }
             )
@@ -4485,7 +4520,15 @@ def page_members(pg: SyncPostgrestClient):
             phone = c4.text_input("Phone", key="m_phone")
             tier = c5.selectbox("Tier", ["Monthly", "Annual"], key="m_tier")
             locker = c6.text_input("Locker", key="m_locker")
-            months = c7.number_input("Pay Months", min_value=1, max_value=12, value=1, step=1, key="m_months")
+            period_label = "Years Paid" if tier == "Annual" else "Months Paid"
+            period_help = (
+                "Enter 1 for a 1-year annual membership (do not enter 12 for 12 months)."
+                if tier == "Annual"
+                else "Enter 1 for a 1-month membership, or up to 12 months prepaid."
+            )
+            months = c7.number_input(
+                period_label, min_value=1, max_value=12, value=1, step=1, key="m_months", help=period_help
+            )
             if st.button("Add Member"):
                 if fn and ln:
                     try:
@@ -4554,6 +4597,7 @@ def page_members(pg: SyncPostgrestClient):
             "locker",
             "join_date",
             "next_billing_date",
+            "last_payment_date",
         ]
         export_buf = io.StringIO()
         export_writer = csv.DictWriter(export_buf, fieldnames=export_fields, extrasaction="ignore")
@@ -4633,6 +4677,7 @@ def page_members(pg: SyncPostgrestClient):
                 "Status": status_text,
                 "Locker": m.get("locker", ""),
                 "Join Date": m.get("join_date", ""),
+                "Last Paid": m.get("last_payment_date") or "",
                 "Next Bill": due_label,
             }
         )
@@ -4955,7 +5000,9 @@ def page_members(pg: SyncPostgrestClient):
 
         st.caption(
             f"Editing {selected.get('first_name', '')} {selected.get('last_name', '')} | "
-            f"Active for {member_active_months(selected, today)} month(s)"
+            f"Active for {member_active_months(selected, today)} month(s) | "
+            f"Due: {selected.get('next_billing_date') or 'Not set'} | "
+            f"Last Paid: {selected.get('last_payment_date') or 'Not set'}"
         )
 
         selected_history = fetch_member_monthly_drinks(pg, member_id=selected["id"])
@@ -5044,6 +5091,19 @@ def page_members(pg: SyncPostgrestClient):
                     index=tier_opts.index(_cur_tier) if _cur_tier in tier_opts else 0,
                     key=f"e_tier_{mid}",
                 )
+                _cur_due = _parse_optional_iso_date(selected.get("next_billing_date")) or today
+                e_due = st.date_input(
+                    "Next Billing Date (Due Date)",
+                    value=_cur_due,
+                    key=f"e_due_{mid}",
+                )
+                _cur_last_paid = _parse_optional_iso_date(selected.get("last_payment_date"))
+                e_last_paid = st.date_input(
+                    "Last Paid Date",
+                    value=_cur_last_paid,
+                    key=f"e_last_paid_{mid}",
+                    help="Date of the member's most recent monthly or annual dues payment. Clear to leave blank.",
+                )
                 if st.button("Save Changes", key=f"save_member_{mid}"):
                     try:
                         prev_snapshot = {
@@ -5056,8 +5116,22 @@ def page_members(pg: SyncPostgrestClient):
                             "locker": selected.get("locker", ""),
                             "status": selected.get("status", "Active"),
                             "tier": selected.get("tier", "Annual"),
+                            "next_billing_date": selected.get("next_billing_date") or "",
+                            "last_payment_date": selected.get("last_payment_date") or "",
                         }
-                        update_member(pg, selected["id"], e_fn, e_ln, e_em, e_ph, e_lk, e_st, e_tier)
+                        update_member(
+                            pg,
+                            selected["id"],
+                            e_fn,
+                            e_ln,
+                            e_em,
+                            e_ph,
+                            e_lk,
+                            e_st,
+                            e_tier,
+                            next_billing_date=e_due.isoformat() if e_due else None,
+                            last_payment_date=e_last_paid.isoformat() if e_last_paid else None,
+                        )
                         undo_stack.append(prev_snapshot)
                         if len(undo_stack) > MAX_MEMBER_EDIT_UNDO:
                             del undo_stack[:-MAX_MEMBER_EDIT_UNDO]
@@ -5088,6 +5162,8 @@ def page_members(pg: SyncPostgrestClient):
                                 "Locker": snap.get("locker", ""),
                                 "Status": snap.get("status", "Active"),
                                 "Tier": snap.get("tier", "Annual"),
+                                "Due Date": snap.get("next_billing_date", ""),
+                                "Last Paid": snap.get("last_payment_date", ""),
                             }
                         )
                     st.caption("Recent undo snapshots (newest first)")
@@ -5128,6 +5204,9 @@ def page_members(pg: SyncPostgrestClient):
                                 snap.get("phone", ""),
                                 snap.get("locker", ""),
                                 snap.get("status", "Active"),
+                                tier=snap.get("tier"),
+                                next_billing_date=snap.get("next_billing_date") or None,
+                                last_payment_date=snap.get("last_payment_date") or None,
                             )
                             undo_stack.pop(restore_index)
                             save_member_edit_undo(pg, undo_stack)
@@ -5155,6 +5234,9 @@ def page_members(pg: SyncPostgrestClient):
                             snap.get("phone", ""),
                             snap.get("locker", ""),
                             snap.get("status", "Active"),
+                            tier=snap.get("tier"),
+                            next_billing_date=snap.get("next_billing_date") or None,
+                            last_payment_date=snap.get("last_payment_date") or None,
                         )
                         undo_stack.pop(undo_index)
                         save_member_edit_undo(pg, undo_stack)
